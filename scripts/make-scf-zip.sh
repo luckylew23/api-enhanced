@@ -24,6 +24,17 @@ find . -path '*@unblockneteasemusic/server/src/request.js' -type f -print0 |
     rm -f "$f.bak"
   done
 
+echo "[2c/4] UNM 码率并列时改按文件大小挑赢家（避免 11s 试听带语音提示抢过整曲）"
+# SELECT_MAX_BR 的 reduce：a.br >= b.br 时保留 a，并列码率会固定留靠前音源，
+# 导致 kuwo 的 11s 试听 M500（481KB）与 bodian 整曲 M500（4.5MB）同为 128k
+# 时，靠前的 kuwo 反而胜出——就是"还有酷我语音提示"的来源。
+# 改为码率并列时按 size 取大者（size 缺失按 0）。
+find . -path '*@unblockneteasemusic/server/src/provider/match.js' -type f -print0 |
+  while IFS= read -r -d '' f; do
+    sed -i.bak 's/audioData = audioDataArr.reduce((a, b) => (a.br >= b.br ? a : b));/audioData = audioDataArr.reduce((a, b) => (a.br === b.br ? ((a.size || 0) >= (b.size || 0) ? a : b) : (a.br > b.br ? a : b)));/' "$f"
+    rm -f "$f.bak"
+  done
+
 echo "[3/4] 剔除大图片与系统垃圾（方案 A：函数仅当 API，public 图片无人经浏览器访问）"
 # 删除 public 下所有 >1MB 的 PNG：既含无引用孤儿(module_test/2170)，
 # 也含文档站示意图(aigen/netease/eapi_params/eapi_response)。

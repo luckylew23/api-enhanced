@@ -119,9 +119,12 @@ for (const key of ['SELECT_MAX_BR', 'FOLLOW_SOURCE_ORDER']) {
 //   pyncmd 挂 10.8s/11.5s 后返回空 url（{"url":"","br":0}，gdstudio 接口无新地址）；
 //   joox 旧接口 api-jooxtt.sanook.com 已死（HTTP 000），稳定吃满超时。
 //   等上游有新进展（server 0.29.0 的新 joox 搜索接口）再评估恢复。
+// 顺序有讲究：bodian 在 kuwo 前——SELECT_MAX_BR 的 reduce 在 br 相同时保留
+// 靠前者；bodian 同 br 会给整曲文件，而 kuwo 对未收录歌曲会返回 11s 试听
+// （M5000004Gmy54cGDqK 等，带"酷我音乐语音提示"），bodian 在前可避免播报。
 const UNM_PROVIDERS = [
-  'kuwo',
   'bodian',
+  'kuwo',
   // 'pyncmd', // 2026-12-16 注释：只返回空 url，挂 10s+ 拖慢
   'bilivideo',
   'kugou',
