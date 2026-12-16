@@ -17,6 +17,13 @@ echo "[2/4] 安装生产依赖（仅 prod，跳过脚本，走国内镜像）"
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
   --registry=https://registry.npmmirror.com >/dev/null
 
+echo "[2b/4] UNM 上游统一 5s 超时（避免 pyncmd/joox 挂 10s+ 拖慢解灰出链接）"
+find . -path '*@unblockneteasemusic/server/src/request.js' -type f -print0 |
+  while IFS= read -r -d '' f; do
+    sed -i.bak 's/const timeoutThreshold = 10 \* 1000;/const timeoutThreshold = 5 * 1000;/' "$f"
+    rm -f "$f.bak"
+  done
+
 echo "[3/4] 剔除大图片与系统垃圾（方案 A：函数仅当 API，public 图片无人经浏览器访问）"
 # 删除 public 下所有 >1MB 的 PNG：既含无引用孤儿(module_test/2170)，
 # 也含文档站示意图(aigen/netease/eapi_params/eapi_response)。

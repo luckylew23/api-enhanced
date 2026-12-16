@@ -115,15 +115,19 @@ for (const key of ['SELECT_MAX_BR', 'FOLLOW_SOURCE_ORDER']) {
 // unm 音源内部的 UNM provider 顺序与范围（沿用此前实测确定的结果）：
 //   kuwo > bodian > pyncmd > bilivideo 命中率与响应最佳，其余作兜底。
 // 不含 youtube / youtubedl（部署地域访问不通）。
+// 2026-12-16 注释掉 pyncmd 与 joox（两首灰歌实测全部 FAIL，纯拖时间）：
+//   pyncmd 挂 10.8s/11.5s 后返回空 url（{"url":"","br":0}，gdstudio 接口无新地址）；
+//   joox 旧接口 api-jooxtt.sanook.com 已死（HTTP 000），稳定吃满超时。
+//   等上游有新进展（server 0.29.0 的新 joox 搜索接口）再评估恢复。
 const UNM_PROVIDERS = [
   'kuwo',
   'bodian',
-  'pyncmd',
+  // 'pyncmd', // 2026-12-16 注释：只返回空 url，挂 10s+ 拖慢
   'bilivideo',
   'kugou',
   'migu',
   'qq',
-  'joox',
+  // 'joox', // 2026-12-16 注释：旧接口已死，稳定吃满超时
   'bilibili',
 ]
 
