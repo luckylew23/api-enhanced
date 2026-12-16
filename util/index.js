@@ -203,6 +203,29 @@ async function matchByUnmProviders(id) {
   }
 }
 
+// unm 的 FLAC 直链（kuwo/bodian 的 F000*.flac、官方 .flac）无播报、码率最高，
+// 可直接采用；其余（M500/M800 试听、mp3）带播报或码率低，值得先试 qishui。
+function isCleanFlac(url) {
+  return (
+    typeof url === 'string' &&
+    (/\.flac($|\?)/i.test(url) || /F000/i.test(url))
+  )
+}
+
+// qishui 解灰封装：开关 ENABLE_QISHUI（默认开）+ 异常静默降级。
+// 需要 opts.request 才能拿到网易歌名/歌手做匹配，缺省直接跳过。
+async function matchQishui(id, opts) {
+  if (process.env.ENABLE_QISHUI === 'false') return null
+  if (!opts || typeof opts.request !== 'function') return null
+  try {
+    const { qishuiMatch } = require('./qishui')
+    return await qishuiMatch(id, opts.query, opts.request)
+  } catch (error) {
+    logger.error('Qishui unblock failed:', error && error.message)
+    return null
+  }
+}
+
 /**
  * 解灰匹配（在解灰包 matchID 之上增加：假成功外链过滤、http→https 升级、UNM provider 顺序）
  * @param {Function} matchID 解灰包的 matchID 函数，由调用方注入（本文件不直接依赖解灰包）
@@ -225,6 +248,16 @@ async function unblockMatch(matchID, id, source, opts) {
 
   // 显式指定音源时只试该音源，保持 /song/url/match?source=xxx 的既有语义
   if (source) {
+    if (source === 'qishui') {
+      const viaQishui = await matchQishui(id, opts)
+      return (
+        viaQishui || {
+          code: 500,
+          message: 'No available source found from qishui',
+          data: null,
+        }
+      )
+    }
     if (source === 'unm') {
       const viaUnm = await matchByUnmProviders(id)
       if (viaUnm) return viaUnm
@@ -239,14 +272,29 @@ async function unblockMatch(matchID, id, source, opts) {
     )
   }
 
+  // unm 置首（2026-11-17 逐源实测：其余第三方 API 当前全部拿不到歌）。
+  // unm 拿到真 FLAC（无播报）直接采用；拿到试听/低码率（带播报）时优先试
+  // qishui（完整曲、无播报），qishui 未命中再回退 unm 结果。
+  let viaUnm = null
+  try {
+    viaUnm = await matchByUnmProviders(id)
+  } catch (error) {
+    logger.error('UNM provider match failed:', error && error.message)
+  }
+  if (viaUnm) {
+    if (isCleanFlac(viaUnm.data && viaUnm.data.url)) return viaUnm
+    const viaQishui = await matchQishui(id, opts)
+    if (viaQishui) return viaQishui
+    return viaUnm
+  }
+  const viaQishui = await matchQishui(id, opts)
+  if (viaQishui) return viaQishui
+
   for (let i = 0, len = UNBLOCK_SOURCE_ORDER.length; i < len; i++) {
     const name = UNBLOCK_SOURCE_ORDER[i]
+    // unm 已在上面单独处理；qishui 由 matchQishui 兜底调用
+    if (name === 'unm') continue
     try {
-      // unm 走指定的 provider 顺序；直调不可用时回退到解灰包自带的 unm 模块
-      if (name === 'unm') {
-        const viaUnm = await matchByUnmProviders(id)
-        if (viaUnm) return viaUnm
-      }
       const hit = normalizeUnblockResult(await matchID(id, name))
       if (hit) return hit
     } catch (error) {
