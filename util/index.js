@@ -90,9 +90,19 @@ const FAKE_UNBLOCK_URL_MARK = 'music.163.com/song/media/outer/url'
 // 2026-12-31 实测（ENABLE_FLAC=false）：
 //   kuwo   M5000004Gmy54cGDqK.mp3  size=185336  br=128000  ≈11.6s  ← 提示音
 //   bodian M800002oNoGe3tMWG6.mp3  size=8829613 br=320000  ≈220s   ← 整曲
-const VOICE_PROMPT_URL_MARKS = ['M5000004Gmy54cGDqK']
+// 2027-01-01 补充：提示音不止 trackmedia 一种路径，还有 lx/resource 下的固定文件
+//   （3057408327.mp3≈6.3s "未登录"、1325645003.mp3≈2.6s），跨歌曲复用，一并拉黑。
+const VOICE_PROMPT_URL_MARKS = [
+  'M5000004Gmy54cGDqK',
+  '3057408327',
+  '1325645003',
+]
 const MIN_FULL_SONG_BYTES = 600 * 1024
 const MIN_FULL_SONG_SECONDS = 45
+// 相对时长阈值：文件真实时长短于原曲期望的 80% 即判为试听/提示音。
+// 整曲与原曲时长几乎一致（实测误差 <1%），80% 留足余量，不会误杀整曲；
+// 而提示音/试听片段（哪怕长达 60s）都远短于整曲，必被拦下。
+const FULL_SONG_DURATION_RATIO = 0.8
 
 // 解灰音源遍历顺序：unm 置首（2026-11-17 逐源实测：其余第三方 API 当前全部
 // 拿不到歌，白等 ~4.2s 才轮到 unm；unm 背后 bodian/kuwo 命中率最佳）。
@@ -196,6 +206,132 @@ async function probeUnblockSize(url) {
   }
 }
 
+// 是否酷我系直链（kuwo/bodian 同源，提示音都来自这里）。
+function isKuwoFamily(url) {
+  return typeof url === 'string' && /kuwo\.cn/i.test(url)
+}
+
+// 从 MP3 头部解析精确时长（秒）。优先读 Xing/Info 头的帧数（VBR/CBR 都准），
+// 无 Xing 时按首帧码率估算 CBR 时长。解析失败返回 0。
+// 关键：UNM 的 br 取自首帧，VBR 文件首帧码率可能远高于平均码率（实测晚婚
+// 首帧被读成 320k、实际 128k），直接用 size*8/br 会严重低估时长；Xing 帧数不受此影响。
+function parseMp3Duration(buf, totalSize) {
+  if (!buf || buf.length < 4) return 0
+  const BITRATES = {
+    1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+  }
+  const SR = {
+    3: [44100, 48000, 32000],
+    2: [22050, 24000, 16000],
+    0: [11025, 12000, 8000],
+  }
+  let off = 0
+  if (buf.slice(0, 3).toString('latin1') === 'ID3') {
+    off = 10 + ((buf[6] << 21) | (buf[7] << 14) | (buf[8] << 7) | buf[9])
+  }
+  while (
+    off < buf.length - 4 &&
+    !(buf[off] === 0xff && (buf[off + 1] & 0xe0) === 0xe0)
+  )
+    off++
+  if (off >= buf.length - 4) return 0
+  const h = buf.slice(off, off + 4)
+  const verBits = (h[1] >> 3) & 3 // 3=MPEG1, 2=MPEG2, 0=MPEG2.5
+  const ver = verBits === 3 ? 1 : 2
+  const srIdx = (h[2] >> 2) & 3
+  const brIdx = (h[2] >> 4) & 15
+  const sr = (SR[verBits] || SR[3])[srIdx]
+  const br = (BITRATES[ver] || BITRATES[1])[brIdx]
+  if (!sr) return 0
+  const mono = h[3] >> 6 === 3
+  const sideInfo = ver === 1 ? (mono ? 17 : 32) : mono ? 9 : 17
+  const xoff = off + 4 + sideInfo
+  const tag = buf.slice(xoff, xoff + 4).toString('latin1')
+  if ((tag === 'Xing' || tag === 'Info') && xoff + 12 <= buf.length) {
+    const flags = buf.readUInt32BE(xoff + 4)
+    if (flags & 1) {
+      const frames = buf.readUInt32BE(xoff + 8)
+      if (frames > 0) return (frames * (ver === 1 ? 1152 : 576)) / sr
+    }
+  }
+  if (br > 0 && totalSize > 0) return (totalSize * 8) / (br * 1000)
+  return 0
+}
+
+// 探测音频精确时长：Range 取前 8KB（足够容纳 Xing 头），解析帧数得时长。
+// 返回 { duration, size }；失败返回 null（调用方据此决定放行/拦截，不误杀）。
+async function probeAudioDuration(url) {
+  if (typeof url !== 'string') return null
+  try {
+    const axios = require('axios')
+    const res = await axios.get(url, {
+      headers: { range: 'bytes=0-8191', 'accept-encoding': 'identity' },
+      responseType: 'arraybuffer',
+      timeout: 4000,
+      maxRedirects: 3,
+      validateStatus: () => true,
+    })
+    const cr = res.headers && res.headers['content-range']
+    const cl = res.headers && res.headers['content-length']
+    const size = Number(cr ? String(cr).split('/').pop() : cl) || 0
+    const buf = Buffer.from(res.data || [])
+    const duration = parseMp3Duration(buf, size)
+    return { duration, size }
+  } catch (error) {
+    return null
+  }
+}
+
+// 解析 UNM 的 find（拿网易侧歌曲期望时长），与 match 共享同一依赖树与缓存。
+let unmFindCache
+function getUnmFind() {
+  if (unmFindCache !== undefined) return unmFindCache
+  try {
+    const utilsEntry =
+      require.resolve('@neteasecloudmusicapienhanced/unblockmusic-utils')
+    const unmEntry = require.resolve('@unblockneteasemusic/server', {
+      paths: [path.dirname(utilsEntry)],
+    })
+    unmFindCache = require(path.join(path.dirname(unmEntry), 'find.js'))
+  } catch (error) {
+    unmFindCache = null
+  }
+  return unmFindCache
+}
+
+// 相对时长判定：估算时长明显短于原曲时，补一次 Xing 精确探测确认。
+// 返回 true = 试听/提示音（应拦截）。仅对酷我系生效；期望时长未知时放行。
+// 估算时长≈期望（正常整曲）时直接放行，不触发探测，零额外开销。
+async function isShortTrial(audio, expectSec) {
+  if (!audio || !(expectSec > 0) || !isKuwoFamily(audio.url)) return false
+  const size = Number(audio.size) || 0
+  const br = Number(audio.br) || 0
+  const estDur = size > 0 && br > 0 ? (size * 8) / br : 0
+  if (estDur >= expectSec * FULL_SONG_DURATION_RATIO) return false
+  const precise = await probeAudioDuration(audio.url)
+  const dur = precise && precise.duration > 0 ? precise.duration : estDur
+  return dur > 0 && dur < expectSec * FULL_SONG_DURATION_RATIO
+}
+
+// 期望时长（秒）按 id 缓存；find 失败/无时长返回 0（相对时长核验自动跳过）。
+const expectedSecondsCache = new Map()
+async function getExpectedSongSeconds(id) {
+  if (expectedSecondsCache.has(id)) return expectedSecondsCache.get(id)
+  let sec = 0
+  const find = getUnmFind()
+  if (find) {
+    try {
+      const info = await find(id)
+      if (info && info.duration > 0) sec = info.duration / 1000
+    } catch (error) {
+      sec = 0
+    }
+  }
+  expectedSecondsCache.set(id, sec)
+  return sec
+}
+
 // 部分音源（oi / byfuns / ddyr 等）返回 http:// 明文链接。若播放器运行在 HTTPS 页面，
 // 浏览器混合内容策略会拦截 http 音频，表现为“播放资源获取失败”。
 // 统一升级为 https（126.net 两种协议 token 通用，已实测 https 可正常回源）。
@@ -254,13 +390,26 @@ function getUnmMatch() {
 async function matchByUnmProviders(id) {
   const match = getUnmMatch()
   if (!match) return null
+  // 网易侧期望时长，用于相对时长核验（find 已被 UNM 缓存，不额外增加网易请求）。
+  const expectSec = await getExpectedSongSeconds(id)
 
-  const pick = (response) => {
+  const pick = async (response) => {
     if (!response || !response.url || isFakeUnblockUrl(response.url))
       return null
     const audio = { ...response, url: toHttpsUrl(response.url) }
+    // 第一道：已知提示音 rid / 极小文件 / 极短时长，直接拦。
     if (isVoicePromptAudio(audio)) {
       logger.warn('UNM voice prompt skipped:', audio.source, audio.url)
+      return null
+    }
+    // 第二道：相对时长核验。拦掉"长于 45s 的试听变体"，并在 br 误判时还原
+    // 真实时长避免误杀。正常整曲估算时长≈期望，不触发探测，零额外开销。
+    if (await isShortTrial(audio, expectSec)) {
+      logger.warn(
+        'UNM trial/prompt skipped (duration):',
+        audio.source,
+        audio.url,
+      )
       return null
     }
     return {
@@ -279,7 +428,7 @@ async function matchByUnmProviders(id) {
   let skipped = null
   try {
     const response = await match(id, UNM_PROVIDERS)
-    const hit = pick(response)
+    const hit = await pick(response)
     if (hit) return hit
     // 整组"成功"但给的是提示音：记下该源，补试时跳过
     if (response) skipped = response.source
@@ -299,7 +448,7 @@ async function matchByUnmProviders(id) {
     match(id, [provider]).catch(() => null),
   )
   for (let i = 0, len = pending.length; i < len; i++) {
-    const hit = pick(await pending[i])
+    const hit = await pick(await pending[i])
     if (hit) return hit
   }
   return null
@@ -417,6 +566,10 @@ module.exports = {
   isVoicePromptUrl,
   isVoicePromptAudio,
   probeUnblockSize,
+  parseMp3Duration,
+  probeAudioDuration,
+  isShortTrial,
+  getExpectedSongSeconds,
   toHttpsUrl,
   unblockMatch,
 
