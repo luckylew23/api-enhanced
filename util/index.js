@@ -300,15 +300,16 @@ function getUnmFind() {
   return unmFindCache
 }
 
-// 相对时长判定：估算时长明显短于原曲时，补一次 Xing 精确探测确认。
-// 返回 true = 试听/提示音（应拦截）。仅对酷我系生效；期望时长未知时放行。
-// 估算时长≈期望（正常整曲）时直接放行，不触发探测，零额外开销。
+// 相对时长判定：用 Xing 精确时长对比原曲期望，短于 80% 即判为试听/提示音。
+// 返回 true = 应拦截。仅对酷我系生效；期望时长未知时放行。
+// 不信任 size*8/br 估算——UNM 的 br 取自首帧，VBR 文件可能高报也可能低报，
+// 低报会让短试听"伪装"成整曲时长而漏网（实测晚婚首帧 320k/实际 128k）。
+// 一律实测前 8KB 的 Xing 帧数，探测失败时才退回估算兜底。
 async function isShortTrial(audio, expectSec) {
   if (!audio || !(expectSec > 0) || !isKuwoFamily(audio.url)) return false
   const size = Number(audio.size) || 0
   const br = Number(audio.br) || 0
   const estDur = size > 0 && br > 0 ? (size * 8) / br : 0
-  if (estDur >= expectSec * FULL_SONG_DURATION_RATIO) return false
   const precise = await probeAudioDuration(audio.url)
   const dur = precise && precise.duration > 0 ? precise.duration : estDur
   return dur > 0 && dur < expectSec * FULL_SONG_DURATION_RATIO
