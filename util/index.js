@@ -194,6 +194,7 @@ async function probeUnblockSize(url) {
       responseType: 'stream',
       timeout: 3000,
       maxRedirects: 3,
+      proxy: false,
       validateStatus: () => true,
     })
     const cr = res.headers && res.headers['content-range']
@@ -270,6 +271,7 @@ async function probeAudioDuration(url) {
       responseType: 'arraybuffer',
       timeout: 4000,
       maxRedirects: 3,
+      proxy: false,
       validateStatus: () => true,
     })
     const cr = res.headers && res.headers['content-range']
@@ -403,8 +405,8 @@ async function matchByUnmProviders(id) {
       logger.warn('UNM voice prompt skipped:', audio.source, audio.url)
       return null
     }
-    // 第二道：相对时长核验。拦掉"长于 45s 的试听变体"，并在 br 误判时还原
-    // 真实时长避免误杀。正常整曲估算时长≈期望，不触发探测，零额外开销。
+    // 第二道：相对时长核验。酷我系一律实测前 8KB 的 Xing/Info 帧数得精确时长，
+    // 短于原曲期望 80% 即判为试听/提示音并换源；探测失败才退回 br 估算兜底。
     if (await isShortTrial(audio, expectSec)) {
       logger.warn(
         'UNM trial/prompt skipped (duration):',
