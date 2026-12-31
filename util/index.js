@@ -84,6 +84,16 @@ const encode = encodeURIComponent
 // “假解灰”链接，VIP 歌通常播不了。解灰时应视为无效，继续尝试下一个真源。
 const FAKE_UNBLOCK_URL_MARK = 'music.163.com/song/media/outer/url'
 
+// 替代音源拿不到完整曲时，会下发几秒~十几秒的"提示音"文件：
+//   "酷我音乐"、"请在酷我音乐 APP 内播放"、"未登录"、"需开通会员后畅听"…
+// 客户端表现为刚开播就念播报。统一特征：URL rid 固定，且文件极短/极小。
+// 2026-12-31 实测（ENABLE_FLAC=false）：
+//   kuwo   M5000004Gmy54cGDqK.mp3  size=185336  br=128000  ≈11.6s  ← 提示音
+//   bodian M800002oNoGe3tMWG6.mp3  size=8829613 br=320000  ≈220s   ← 整曲
+const VOICE_PROMPT_URL_MARKS = ['M5000004Gmy54cGDqK']
+const MIN_FULL_SONG_BYTES = 600 * 1024
+const MIN_FULL_SONG_SECONDS = 45
+
 // 解灰音源遍历顺序：unm 置首（2026-11-17 逐源实测：其余第三方 API 当前全部
 // 拿不到歌，白等 ~4.2s 才轮到 unm；unm 背后 bodian/kuwo 命中率最佳）。
 // 其余源保留作备胎（unm 偶发失效或对方恢复时可兜底），死源单轮通常 <1.5s 且
@@ -122,6 +132,8 @@ for (const key of ['SELECT_MAX_BR', 'FOLLOW_SOURCE_ORDER']) {
 // 顺序有讲究：bodian 在 kuwo 前——SELECT_MAX_BR 的 reduce 在 br 相同时保留
 // 靠前者；bodian 同 br 会给整曲文件，而 kuwo 对未收录歌曲会返回 11s 试听
 // （M5000004Gmy54cGDqK 等，带"酷我音乐语音提示"），bodian 在前可避免播报。
+// 这是第一道防线；第二道是 matchByUnmProviders 的 size/br 提示音过滤 + 换源，
+// 拦掉 bodian/其他源偶尔下发的"未登录"等短提示音。
 const UNM_PROVIDERS = [
   'bodian',
   'kuwo',
@@ -139,6 +151,51 @@ function isFakeUnblockUrl(url) {
   return typeof url === 'string' && url.includes(FAKE_UNBLOCK_URL_MARK)
 }
 
+// URL 命中的已知语音提示/试听片段 rid
+function isVoicePromptUrl(url) {
+  return (
+    typeof url === 'string' &&
+    VOICE_PROMPT_URL_MARKS.some((mark) => url.includes(mark))
+  )
+}
+
+// 判定解灰结果是否为"语音提示/试听片段"。无体积信息时不误杀（放行）。
+// audio 可为 UNM 的 audioData（{url,size,br,source}）或解灰包的 result.data。
+function isVoicePromptAudio(audio) {
+  if (!audio || typeof audio !== 'object') return false
+  const url = audio.url || (audio.data && audio.data.url)
+  if (isVoicePromptUrl(url)) return true
+  const size = Number(audio.size || (audio.data && audio.data.size) || 0)
+  const br = Number(audio.br || (audio.data && audio.data.br) || 0)
+  if (!(size > 0)) return false
+  if (size < MIN_FULL_SONG_BYTES) return true
+  if (br > 0 && (size * 8) / br < MIN_FULL_SONG_SECONDS) return true
+  return false
+}
+
+// 解灰包的 matchID 只返回 url，没有 size/br。用一次 Range 探测拿文件总大小，
+// 短音频（提示音）直接丢弃。探测失败/拿不到长度时返回 0（不误杀）。
+async function probeUnblockSize(url) {
+  if (typeof url !== 'string' || isVoicePromptUrl(url)) return 0
+  try {
+    const axios = require('axios')
+    const res = await axios.get(url, {
+      headers: { range: 'bytes=0-0', 'accept-encoding': 'identity' },
+      responseType: 'stream',
+      timeout: 3000,
+      maxRedirects: 3,
+      validateStatus: () => true,
+    })
+    const cr = res.headers && res.headers['content-range']
+    const cl = res.headers && res.headers['content-length']
+    const total = Number(cr ? String(cr).split('/').pop() : cl)
+    if (res.data && typeof res.data.destroy === 'function') res.data.destroy()
+    return Number.isFinite(total) && total > 0 ? total : 0
+  } catch (error) {
+    return 0
+  }
+}
+
 // 部分音源（oi / byfuns / ddyr 等）返回 http:// 明文链接。若播放器运行在 HTTPS 页面，
 // 浏览器混合内容策略会拦截 http 音频，表现为“播放资源获取失败”。
 // 统一升级为 https（126.net 两种协议 token 通用，已实测 https 可正常回源）。
@@ -146,12 +203,18 @@ function toHttpsUrl(url) {
   return typeof url === 'string' ? url.replace(/^http:\/\//i, 'https://') : url
 }
 
-// 校验单次解灰结果是否为可用真源；可用则顺带把 url 升级为 https，否则返回 null
-function normalizeUnblockResult(result) {
+// 校验单次解灰结果是否为可用真源；可用则顺带把 url 升级为 https，否则返回 null。
+// matchID 各音源没有 size/br，补一次 Range 探测挡掉"未登录/酷我音乐"之类短提示音。
+async function normalizeUnblockResult(result) {
   if (!result || result.code !== 200 || !result.data || !result.data.url) {
     return null
   }
-  if (isFakeUnblockUrl(result.data.url)) {
+  if (isFakeUnblockUrl(result.data.url) || isVoicePromptUrl(result.data.url)) {
+    return null
+  }
+  const size = await probeUnblockSize(result.data.url)
+  if (size > 0 && size < MIN_FULL_SONG_BYTES) {
+    logger.warn('Unblock voice prompt skipped:', result.data.url)
     return null
   }
   return {
@@ -183,35 +246,70 @@ function getUnmMatch() {
   return unmMatchCache
 }
 
-// 按 UNM_PROVIDERS 指定的顺序解灰；不可用、未命中或调用抛错时返回 null，由调用方回退。
-// 注意：match() 是真实网络请求，可能超时/抛错，必须兜底，否则会中断整轮遍历。
+// 按 UNM_PROVIDERS 指定的顺序解灰；命中语音提示/试听片段时跳过该源继续找。
+// 两阶段：先整组调一次（find(id) 只请求一次网易详情，最快）；整组结果若是
+// 提示音，再并行补试其余 provider——FOLLOW_SOURCE_ORDER 会短路在第一个"成功"
+// 的源上，靠整组调用换不了源，必须拆开重试。find 结果已被 UNM 缓存，补试不
+// 会重复请求网易详情。
 async function matchByUnmProviders(id) {
   const match = getUnmMatch()
   if (!match) return null
-  try {
-    const response = await match(id, UNM_PROVIDERS)
+
+  const pick = (response) => {
     if (!response || !response.url || isFakeUnblockUrl(response.url))
       return null
+    const audio = { ...response, url: toHttpsUrl(response.url) }
+    if (isVoicePromptAudio(audio)) {
+      logger.warn('UNM voice prompt skipped:', audio.source, audio.url)
+      return null
+    }
     return {
       code: 200,
       message: 'success',
-      data: { url: toHttpsUrl(response.url), source: 'unm' },
+      data: {
+        url: audio.url,
+        source: 'unm',
+        provider: audio.source,
+        br: audio.br,
+        size: audio.size,
+      },
     }
+  }
+
+  let skipped = null
+  try {
+    const response = await match(id, UNM_PROVIDERS)
+    const hit = pick(response)
+    if (hit) return hit
+    // 整组"成功"但给的是提示音：记下该源，补试时跳过
+    if (response) skipped = response.source
   } catch (error) {
+    // 整组全失败（所有源都没命中）：没必要再逐个重试
     logger.error(
       'UNM provider match failed:',
       (error && error.message) || error,
     )
     return null
   }
+
+  const rest = UNM_PROVIDERS.filter((provider) => provider !== skipped)
+  // 全部并发发起，但按 UNM_PROVIDERS 优先级依次取结果：既不让低优先级源
+  // 抢答，也不必等最慢的失败源跑满超时。
+  const pending = rest.map((provider) =>
+    match(id, [provider]).catch(() => null),
+  )
+  for (let i = 0, len = pending.length; i < len; i++) {
+    const hit = pick(await pending[i])
+    if (hit) return hit
+  }
+  return null
 }
 
 // unm 的 FLAC 直链（kuwo/bodian 的 F000*.flac、官方 .flac）无播报、码率最高，
 // 可直接采用；其余（M500/M800 试听、mp3）带播报或码率低，值得先试 qishui。
 function isCleanFlac(url) {
   return (
-    typeof url === 'string' &&
-    (/\.flac($|\?)/i.test(url) || /F000/i.test(url))
+    typeof url === 'string' && (/\.flac($|\?)/i.test(url) || /F000/i.test(url))
   )
 }
 
@@ -265,7 +363,7 @@ async function unblockMatch(matchID, id, source, opts) {
       const viaUnm = await matchByUnmProviders(id)
       if (viaUnm) return viaUnm
     }
-    const only = normalizeUnblockResult(await matchID(id, source))
+    const only = await normalizeUnblockResult(await matchID(id, source))
     return (
       only || {
         code: 500,
@@ -298,7 +396,7 @@ async function unblockMatch(matchID, id, source, opts) {
     // unm 已在上面单独处理；qishui 由 matchQishui 兜底调用
     if (name === 'unm') continue
     try {
-      const hit = normalizeUnblockResult(await matchID(id, name))
+      const hit = await normalizeUnblockResult(await matchID(id, name))
       if (hit) return hit
     } catch (error) {
       // 单个音源异常（超时 / 上游返回错误页）不应中断整轮遍历，继续试下一个
@@ -308,7 +406,7 @@ async function unblockMatch(matchID, id, source, opts) {
 
   // 兜底：若解灰包升级后音源模块改名，上面的静态顺序会全部落空，
   // 此时回退到解灰包自身的默认遍历，保证功能不因模块改名而整体失效。
-  const fallback = normalizeUnblockResult(await matchID(id))
+  const fallback = await normalizeUnblockResult(await matchID(id))
   return (
     fallback || { code: 500, message: 'No available source found', data: null }
   )
@@ -316,6 +414,9 @@ async function unblockMatch(matchID, id, source, opts) {
 
 module.exports = {
   isFakeUnblockUrl,
+  isVoicePromptUrl,
+  isVoicePromptAudio,
+  probeUnblockSize,
   toHttpsUrl,
   unblockMatch,
 

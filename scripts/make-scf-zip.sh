@@ -29,6 +29,8 @@ echo "[2c/4] UNM 码率并列时改按文件大小挑赢家（避免 11s 试听�
 # 导致 kuwo 的 11s 试听 M500（481KB）与 bodian 整曲 M500（4.5MB）同为 128k
 # 时，靠前的 kuwo 反而胜出——就是"还有酷我语音提示"的来源。
 # 改为码率并列时按 size 取大者（size 缺失按 0）。
+# 2026-12-31: util/index.js 另有 size/br 提示音过滤 + 换源作第二道防线，
+# 这里仍保留为 SELECT_MAX_BR 模式下的第一道防线。
 find . -path '*@unblockneteasemusic/server/src/provider/match.js' -type f -print0 |
   while IFS= read -r -d '' f; do
     sed -i.bak 's/audioData = audioDataArr.reduce((a, b) => (a.br >= b.br ? a : b));/audioData = audioDataArr.reduce((a, b) => (a.br === b.br ? ((a.size || 0) >= (b.size || 0) ? a : b) : (a.br > b.br ? a : b)));/' "$f"

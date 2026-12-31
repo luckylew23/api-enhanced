@@ -52,7 +52,8 @@ function accessKeyMiddleware(req, res, next) {
       // 播放器把基地址写成 https://host/key/<口令>/ 时会拼出 //search，
       // 这里把剥离前缀后的多余前导斜杠收敛成一个，避免 Express 匹配不到路由。
       const rest = (m[2] || '').replace(/^\/+/, '')
-      req.url = '/' + rest + (require('url').parse(req.originalUrl).search || '')
+      req.url =
+        '/' + rest + (require('url').parse(req.originalUrl).search || '')
       return next()
     }
     req.accessKeyVerified = false

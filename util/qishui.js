@@ -155,7 +155,10 @@ async function qishuiSug(keyword, device) {
   const out = []
   for (const s of json.sugs || []) {
     if (s.content_type === 'track' && s.entity && s.entity.track) {
-      out.push({ id: String(s.entity.track.id), text: String(s.suggestion || '') })
+      out.push({
+        id: String(s.entity.track.id),
+        text: String(s.suggestion || ''),
+      })
     }
   }
   return out
@@ -258,11 +261,15 @@ async function qishuiMatch(id, query, request) {
     song = ((res && res.body && res.body.songs) || [])[0]
   } catch (error) {
     logger.debug &&
-      logger.debug(`qishui: song detail miss for ${id}: ${error && error.message}`)
+      logger.debug(
+        `qishui: song detail miss for ${id}: ${error && error.message}`,
+      )
   }
   if (!song || !song.name) return null
   const neName = String(song.name)
-  const neArtists = (song.ar || []).map((a) => String(a.name || '').trim()).filter(Boolean)
+  const neArtists = (song.ar || [])
+    .map((a) => String(a.name || '').trim())
+    .filter(Boolean)
 
   // 2. 汽水 Sug 搜索(歌名 + 首位歌手)
   let sugs
@@ -273,7 +280,8 @@ async function qishuiMatch(id, query, request) {
       device,
     )
   } catch (error) {
-    logger.debug && logger.debug(`qishui: sug miss for ${id}: ${error && error.message}`)
+    logger.debug &&
+      logger.debug(`qishui: sug miss for ${id}: ${error && error.message}`)
     return null
   }
 
@@ -292,7 +300,9 @@ async function qishuiMatch(id, query, request) {
       }
     } catch (error) {
       logger.debug &&
-        logger.debug(`qishui: track_v2 miss for ${cand.id}: ${error && error.message}`)
+        logger.debug(
+          `qishui: track_v2 miss for ${cand.id}: ${error && error.message}`,
+        )
     }
   }
   if (!best) return null
