@@ -19,6 +19,6 @@
   ],
   "env": {
     "NODE_ENV": "production",
-    "ENABLE_FLAC": "true"
+    "ENABLE_FLAC": "false"
   }
 }
